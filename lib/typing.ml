@@ -86,7 +86,7 @@ let rec infer functions env e =
       let* () = expect fn.param_ty t in
       Ok fn.return_ty
 
-  | Send _ ->
+  | Send (c, v) ->
       let* tc = infer functions env c in
       let* s = expect_endpoint tc in
       (match s with
@@ -96,7 +96,7 @@ let rec infer functions env e =
             Ok (TEndpoint s')
         | _ ->
           Error (Invalid_op ("send", s)))
-  | Receive _ ->
+  | Receive c ->
       let* tc = infer functions env c in
       let* s = expect_endpoint tc in
       (match s with

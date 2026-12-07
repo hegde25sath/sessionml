@@ -101,13 +101,130 @@ let ordinary_tests = [
     check_func [f] f =
       Error (Type_mismatch (TInt, TBool)));
 
-  QCheck.Test.make
-    ~name:"let preserves integer type"
-    ~count:200
-    QCheck.int
+  QCheck.Test.make ~name:"let preserves integer type" ~count:200 QCheck.int
     (fun n ->
       typecheck (Let ("x", Int n, Var "x")) =
         Ok TInt);
 ]
 
-let () = QCheck_runner.run_tests_main ordinary_tests
+let send_int =
+  Session_type.(Send (Int, End))
+
+let recv_int =
+  Session_type.(Recv (Int, End))
+
+let send_env = [
+  "c", TEndpoint send_int
+]
+
+let recv_env = [
+  "c", TEndpoint recv_int
+]
+
+let end_env = [
+  "c", TEndpoint Session_type.End
+]
+
+let session_tests = [
+  test "send advances protocol" (fun () ->
+    typecheck ~env:send_env
+      (Send (Var "c", Int 42)) =
+        Ok (TEndpoint Session_type.End));
+
+  test "send incorrect payload" (fun () ->
+    typecheck ~env:send_env
+      (Send (Var "c", Bool true)) =
+        Error (Type_mismatch (TInt, TBool)));
+
+  test "send on receiving endpoint" (fun () ->
+    typecheck ~env:recv_env
+      (Send (Var "c", Int 42)) =
+        Error (Invalid_op ("send", recv_int)));
+
+  test "send on non-endpoint" (fun () ->
+    typecheck (Send (Int 0, Int 42)) =
+      Error (Expected_endpoint TInt));
+
+  test "receive advances protocol" (fun () ->
+    typecheck ~env:recv_env
+      (Receive (Var "c")) =
+        Ok (TPair (
+          TInt,
+          TEndpoint Session_type.End
+        )));
+
+  test "receive on sending endpoint" (fun () ->
+    typecheck ~env:send_env
+      (Receive (Var "c")) =
+        Error (Invalid_op ("receive", send_int)));
+
+  test "receive on non-endpoint" (fun () ->
+    typecheck (Receive (Bool true)) =
+      Error (Expected_endpoint TBool));
+
+  test "receive and destructure" (fun () ->
+    let e =
+      LetPair ("x", "c1", Receive (Var "c"),
+        Close (Var "c1"))
+    in
+    typecheck ~env:recv_env e = Ok TUnit);
+
+  test "close completed endpoint" (fun () ->
+    typecheck ~env:end_env
+      (Close (Var "c")) = Ok TUnit);
+
+  test "premature close" (fun () ->
+    typecheck ~env:send_env
+      (Close (Var "c")) =
+        Error (Invalid_op ("close", send_int)));
+
+  test "close non-endpoint" (fun () ->
+    typecheck (Close Unit) =
+      Error (Expected_endpoint TUnit));
+
+  test "cancel sending endpoint" (fun () ->
+    typecheck ~env:send_env
+      (Cancel (Var "c")) = Ok TUnit);
+
+  test "cancel receiving endpoint" (fun () ->
+    typecheck ~env:recv_env
+      (Cancel (Var "c")) = Ok TUnit);
+
+  test "cancel completed endpoint" (fun () ->
+    typecheck ~env:end_env
+      (Cancel (Var "c")) = Ok TUnit);
+
+  test "cancel non-endpoint" (fun () ->
+    typecheck (Cancel (Int 42)) =
+      Error (Expected_endpoint TInt));
+
+  test "complete protocol" (fun () ->
+    let e =
+      Let ("c1", Send (Var "c", Int 42),
+        Close (Var "c1"))
+    in
+    typecheck ~env:send_env e = Ok TUnit);
+
+  test "normal example program" (fun () ->
+    check_program Examples.normal = Ok ());
+
+  test "explicit cancellation example" (fun () ->
+    check_program Examples.explicit_cancel = Ok ());
+
+  test "incompatible entry protocol" (fun () ->
+    let p = {
+      Examples.normal with
+      protocol = Session_type.End
+    } in
+    match check_program p with
+    | Error (Type_mismatch _) -> true
+    | _ -> false);
+
+  QCheck.Test.make ~name:"integer send advances protocol" ~count:200 QCheck.int
+    (fun n ->
+      typecheck ~env:send_env
+        (Send (Var "c", Int n)) =
+          Ok (TEndpoint Session_type.End));
+]
+
+let () = QCheck_runner.run_tests_main (ordinary_tests @ session_tests)
