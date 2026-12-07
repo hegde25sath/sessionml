@@ -9,7 +9,7 @@ type type_error =
   | Expected_pair of ty
   | Dup_binding of name
   | Expected_endpoint of ty
-  | Ivalid_op of string * Session_type.t
+  | Invalid_op of string * Session_type.t
   | Dup_func of name
 
 let ( let* ) r f = Result.bind r f
@@ -87,16 +87,35 @@ let rec infer functions env e =
       Ok fn.return_ty
 
   | Send _ ->
-      Error (Unsupported_expr "send")
-
+      let* tc = infer functions env c in
+      let* s = expect_endpoint tc in
+      (match s with
+        | Session_type.Send (a, s') ->
+            let* tv = infer functions env v in
+            let* () = expect (payload_ty a) tv in
+            Ok (TEndpoint s')
+        | _ ->
+          Error (Invalid_op ("send", s)))
   | Receive _ ->
-      Error (Unsupported_expr "receive")
-
-  | Close _ ->
-      Error (Unsupported_expr "close")
-
-  | Cancel _ ->
-      Error (Unsupported_expr "cancel")
+      let* tc = infer functions env c in
+      let* s = expect_endpoint tc in
+      (match s with
+       | Session_type.Recv (a, s') ->
+           Ok (TPair (payload_ty a, TEndpoint s'))
+       | _ ->
+           Error (Invalid_op ("receive", s)))
+  | Close c ->
+      let* tc = infer functions env c in
+      let* s = expect_endpoint tc in
+      (match s with
+       | Session_type.End ->
+           Ok TUnit
+       | _ ->
+           Error (Invalid_op ("close", s)))
+  | Cancel c ->
+      let* tc = infer functions env c in
+      let* _ = expect_endpoint tc in
+      Ok TUnit
 
 let typecheck ?(functions = []) ?(env = []) e =
   infer functions env e
@@ -105,3 +124,28 @@ let check_func functions (f : func) =
   let env = [f.param, f.param_ty] in
   let* t = infer functions env f.body in
   expect f.return_ty t
+
+let check_entry functions name protocol =
+  let* f = lookup_function functions name in
+  let* () = expect (TEndpoint protocol) f.param_ty in
+  expect TUnit f.return_ty
+
+let check_program (p : program) =
+  let rec check_all seen = function
+    | [] -> Ok ()
+    | (f : func) :: rest ->
+        if List.mem f.name seen then
+          Error (Dup_func f.name)
+        else
+          let* () = check_func p.functions f in
+          check_all (f.name :: seen) rest
+  in
+
+  let* () = check_all [] p.functions in
+
+  let* () =
+    check_entry p.functions p.sender p.protocol
+  in
+
+  check_entry p.functions p.receiver
+    (Session_type.dual p.protocol)
