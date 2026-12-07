@@ -1,3 +1,9 @@
 (test
  (name test_sessionml)
+ (modules test_sessionml)
+ (libraries sessionml qcheck))
+
+(test
+ (name test_typing)
+ (modules test_typing)
  (libraries sessionml qcheck))
