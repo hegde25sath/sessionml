@@ -8,7 +8,9 @@ type type_error =
   | Type_mismatch of ty * ty
   | Expected_pair of ty
   | Dup_binding of name
-  | Unsupported_expr of string
+  | Expected_endpoint of ty
+  | Ivalid_op of string * Session_type.t
+  | Dup_func of name
 
 let ( let* ) r f = Result.bind r f
 
@@ -28,6 +30,16 @@ let lookup_function (functions : func list) f =
   match List.find_opt (fun (fn : func) -> fn.name = f) functions with
   | Some fn -> Ok fn
   | None -> Error (Unknown_func f)
+
+let payload_ty = function
+  | Session_type.Int -> TInt
+  | Session_type.Bool -> TBool
+  | Session_type.String -> TString
+  | Session_type.Unit -> TUnit
+
+let expect_endpoint = function
+  | TEndpoint s -> Ok s
+  | t -> Error (Expected_endpoint t)
 
 let rec infer functions env e =
   match e with
