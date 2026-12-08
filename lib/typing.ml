@@ -248,3 +248,10 @@ let check_program (p : program) =
   in
   let* () = check_all p.functions in
   check_acyclic p.functions
+
+type mode =
+  | Linear
+
+let elaborate Linear p =
+  let* () = check_program p in
+  Ok (Core.Program p)

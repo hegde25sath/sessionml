@@ -606,9 +606,41 @@ let control_flow_tests = [
       typecheck ~env:end_env e = Ok TUnit);
 ]
 
+let elaboration_tests = [
+  test "linear elaboration preserves normal program"
+    (fun () ->
+      match elaborate Linear Examples.normal with
+      | Ok core ->
+          Core.to_syntax core = Examples.normal
+      | Error _ -> false);
+
+  test "linear elaboration preserves explicit cancellation"
+    (fun () ->
+      match elaborate Linear Examples.explicit_cancel with
+      | Ok core ->
+          Core.to_syntax core = Examples.explicit_cancel
+      | Error _ -> false);
+
+  test "linear elaboration rejects abandonment"
+    (fun () ->
+      elaborate Linear Examples.abandon =
+        Error (Unused_resource "c2"));
+
+  test "linear elaboration rejects invalid entry protocol"
+    (fun () ->
+      let p = {
+        Examples.normal with
+        protocol = Session_type.End
+      } in
+      match elaborate Linear p with
+      | Error (Type_mismatch _) -> true
+      | _ -> false);
+]
+
 let () =
   QCheck_runner.run_tests_main
     (ordinary_tests
      @ session_tests
      @ ownership_tests
-     @ control_flow_tests)
+     @ control_flow_tests
+     @ elaboration_tests)
