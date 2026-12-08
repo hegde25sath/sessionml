@@ -637,10 +637,378 @@ let elaboration_tests = [
       | _ -> false);
 ]
 
+let rec count_cancels = function
+  | Int _
+  | Bool _
+  | String _
+  | Unit
+  | Var _ -> 0
+  | Cancel e -> 1 + count_cancels e
+  | Pair (e1, e2)
+  | Let (_, e1, e2)
+  | LetPair (_, _, e1, e2)
+  | Send (e1, e2) ->
+      count_cancels e1 + count_cancels e2
+  | If (cond, e1, e2) ->
+      count_cancels cond
+      + count_cancels e1
+      + count_cancels e2
+  | Call (_, e)
+  | Receive e
+  | Close e ->
+      count_cancels e
+
+let program_cancels (p : program) =
+  List.fold_left
+    (fun n (f : func) ->
+      n + count_cancels f.body)
+    0
+    p.functions
+
+let elaborate_helper (f : func) =
+  let p = {
+    Examples.normal with
+    functions = f :: Examples.normal.functions
+  } in
+
+  let* core = elaborate Affine p in
+  let p' = Core.to_syntax core in
+
+  lookup_function p'.functions f.name
+
+let affine_tests = [
+  test "affine accepts abandoned endpoint" (fun () ->
+    match elaborate Affine Examples.abandon with
+    | Ok _ -> true
+    | Error _ -> false);
+
+  test "affine elaboration produces linear core"
+    (fun () ->
+      match elaborate Affine Examples.abandon with
+      | Ok core ->
+          check_program (Core.to_syntax core) = Ok ()
+      | Error _ -> false);
+
+  test "affine inserts exactly one cancellation"
+    (fun () ->
+      match elaborate Affine Examples.abandon with
+      | Ok core ->
+          program_cancels (Core.to_syntax core) = 1
+      | Error _ -> false);
+
+  test "normal program is unchanged in affine mode"
+    (fun () ->
+      match elaborate Affine Examples.normal with
+      | Ok core ->
+          Core.to_syntax core = Examples.normal
+      | Error _ -> false);
+
+  test "explicit cancellation does not duplicate cleanup"
+    (fun () ->
+      match elaborate Affine Examples.explicit_cancel with
+      | Ok core ->
+          Core.to_syntax core = Examples.explicit_cancel
+      | Error _ -> false);
+
+  test "cancellation targets the abandoned continuation"
+    (fun () ->
+      match elaborate Affine Examples.abandon with
+      | Error _ -> false
+
+      | Ok core ->
+          let p = Core.to_syntax core in
+
+          (match lookup_function p.functions p.sender with
+           | Ok f ->
+               (match f.body with
+                | Let ("c1", _,
+                    Let ("c2", _,
+                      Let (r, Unit,
+                        Let (_, Cancel (Var "c2"),
+                          Var r')))) ->
+                    r = r'
+
+                | _ -> false)
+
+           | Error _ -> false));
+
+  test "affine still rejects endpoint duplication"
+    (fun () ->
+      let f = {
+        finish with
+        name = "duplicate";
+        return_ty =
+          TPair (
+            TEndpoint Session_type.End,
+            TEndpoint Session_type.End
+          );
+        body = Pair (Var "c", Var "c")
+      } in
+
+      elaborate_helper f =
+        Error (Already_consumed "c"));
+
+  test "affine still rejects protocol violations"
+    (fun () ->
+      let f = {
+        finish with
+        name = "invalid";
+        body = Close (Int 42)
+      } in
+
+      elaborate_helper f =
+        Error (Expected_endpoint TInt));
+]
+
+let cleanup_tests = [
+  test "unused function parameter is cancelled"
+    (fun () ->
+      let f = {
+        finish with
+        name = "abandon_parameter";
+        body = Unit
+      } in
+
+      match elaborate_helper f with
+      | Ok f' ->
+          count_cancels f'.body = 1
+      | Error _ -> false);
+
+  test "cleanup preserves original return value"
+    (fun () ->
+      let f = {
+        finish with
+        name = "return_integer";
+        return_ty = TInt;
+        body = Int 42
+      } in
+
+      match elaborate_helper f with
+      | Ok f' ->
+          (match f'.body with
+           | Let (r, Int 42,
+               Let (_, Cancel (Var "c"), Var r')) ->
+               r = r'
+           | _ -> false)
+
+      | Error _ -> false);
+
+  test "returned endpoint is not cancelled"
+    (fun () ->
+      match elaborate_helper transfer with
+      | Ok f' ->
+          f'.body = transfer.body
+      | Error _ -> false);
+
+  test "transferred endpoint is not cancelled again"
+    (fun () ->
+      let f = {
+        finish with
+        name = "move_endpoint";
+        body =
+          Let ("c1", Var "c",
+            Close (Var "c1"))
+      } in
+
+      match elaborate_helper f with
+      | Ok f' ->
+          count_cancels f'.body = 0
+      | Error _ -> false);
+
+  test "abandoned endpoint inside pair is cancelled"
+    (fun () ->
+      let f = {
+        finish with
+        name = "abandon_pair";
+        body =
+          Let ("p", Pair (Int 42, Var "c"),
+            Unit)
+      } in
+
+      match elaborate_helper f with
+      | Ok f' ->
+          count_cancels f'.body = 1
+      | Error _ -> false);
+
+  test "nested resource pair is cancelled"
+    (fun () ->
+      let f = {
+        finish with
+        name = "abandon_nested_pair";
+        body =
+          Let ("p",
+            Pair (Int 42,
+              Pair (Bool true, Var "c")),
+            Unit)
+      } in
+
+      match elaborate_helper f with
+      | Ok f' ->
+          count_cancels f'.body = 1
+      | Error _ -> false);
+
+  test "unused receive continuation is cancelled"
+    (fun () ->
+      let f = {
+        name = "receive_and_abandon";
+        param = "c";
+        param_ty = TEndpoint recv_int;
+        return_ty = TInt;
+        body =
+          LetPair ("x", "c1", Receive (Var "c"),
+            Var "x")
+      } in
+
+      match elaborate_helper f with
+      | Ok f' ->
+          count_cancels f'.body = 1
+      | Error _ -> false);
+
+  test "cleanup of multiple resources in pair"
+    (fun () ->
+      let endpoint =
+        TEndpoint Session_type.End
+      in
+
+      let f = {
+        name = "abandon_multiple";
+        param = "p";
+        param_ty = TPair (endpoint, endpoint);
+        return_ty = TUnit;
+        body = Unit
+      } in
+
+      match elaborate_helper f with
+      | Ok f' ->
+          count_cancels f'.body = 2
+      | Error _ -> false);
+]
+
+let hygiene_tests = [
+  test "shadowing does not prevent outer cleanup"
+    (fun () ->
+      let f = {
+        finish with
+        name = "shadow_endpoint";
+        return_ty = TInt;
+        body =
+          Let ("c", Int 42, Var "c")
+      } in
+
+      match elaborate_helper f with
+      | Ok f' ->
+          count_cancels f'.body = 1
+      | Error _ -> false);
+
+  test "compiler-generated names avoid capture"
+    (fun () ->
+      let f = {
+        finish with
+        name = "freshness";
+        param = "__sessionml0";
+        return_ty = TInt;
+        body = Int 42
+      } in
+
+      match elaborate_helper f with
+      | Ok f' ->
+          (match f'.body with
+           | Let (r, Int 42,
+               Let (_, Cancel (Var x), Var r')) ->
+               x = "__sessionml0"
+               && r <> x
+               && r = r'
+           | _ -> false)
+
+      | Error _ -> false);
+
+  test "branch-local abandonment is elaborated"
+    (fun () ->
+      let f = {
+        finish with
+        name = "branch_cleanup";
+        body =
+          If (Bool true,
+            Let ("d", Var "c", Unit),
+            Cancel (Var "c"))
+      } in
+
+      match elaborate_helper f with
+      | Ok f' ->
+          count_cancels f'.body = 2
+      | Error _ -> false);
+
+  test "inconsistent branch ownership remains rejected"
+    (fun () ->
+      let f = {
+        finish with
+        name = "inconsistent";
+        body =
+          If (Bool true,
+            Cancel (Var "c"),
+            Unit)
+      } in
+
+      elaborate_helper f =
+        Error Branch_ownership_mismatch);
+]
+
+let affine_properties = [
+  QCheck.Test.make
+    ~name:"affine elaboration preserves linear programs"
+    ~count:200
+    QCheck.int
+    (fun n ->
+      let f = {
+        finish with
+        name = "linear_helper";
+        return_ty = TInt;
+        body =
+          Let ("u", Close (Var "c"), Int n)
+      } in
+
+      let p = {
+        Examples.normal with
+        functions = f :: Examples.normal.functions
+      } in
+
+      match elaborate Linear p, elaborate Affine p with
+      | Ok linear, Ok affine ->
+          Core.to_syntax linear =
+            Core.to_syntax affine
+
+      | _ -> false);
+
+  QCheck.Test.make
+    ~name:"affine cleanup preserves generated return value"
+    ~count:200
+    QCheck.int
+    (fun n ->
+      let f = {
+        finish with
+        name = "affine_helper";
+        return_ty = TInt;
+        body = Int n
+      } in
+
+      match elaborate_helper f with
+      | Ok f' ->
+          (match f'.body with
+           | Let (r, Int m,
+               Let (_, Cancel (Var "c"), Var r')) ->
+               n = m && r = r'
+           | _ -> false)
+      | Error _ -> false);
+]
+
 let () =
   QCheck_runner.run_tests_main
     (ordinary_tests
      @ session_tests
      @ ownership_tests
      @ control_flow_tests
-     @ elaboration_tests)
+     @ elaboration_tests
+     @ affine_tests
+     @ cleanup_tests
+     @ hygiene_tests
+     @ affine_properties)
