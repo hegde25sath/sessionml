@@ -67,6 +67,15 @@ let payload_type = function
 let require_open ep =
   if ep.status <> Open then invalid_arg "endpoint is not open"
 
+let retire ep =
+  ep.status <- Abandoned;
+  Queue.clear ep.inbox
+
+let cancel session side =
+  let local = endpoint session side in
+  require_open local;
+  retire local
+
 let send session side value =
   let local = endpoint session side in
   let remote = endpoint session (peer side) in
@@ -80,21 +89,21 @@ let send session side value =
 
       (match remote.status with
        | Open -> Queue.add value remote.inbox
-       | Closing | Closed | Abandoned -> invalid_arg "send: peer is not open");
+       | Abandoned -> ()
+       | Closing | Closed -> invalid_arg "send: peer is closing/closed");
       local.protocol <- next;
       side
   | _ -> invalid_arg "send: invalid protocol"
 
 let receive session side =
   let local = endpoint session side in
+  let remote = endpoint session (peer side) in
 
   require_open local;
 
   match local.protocol with
   | Session_type.Recv (a, next) ->
-      if Queue.is_empty local.inbox then
-        Blocked
-      else
+      if not (Queue.is_empty local.inbox) then (
         let value = Queue.peek local.inbox in
 
         if payload_type value <> a then
@@ -105,9 +114,13 @@ let receive session side =
         local.protocol <- next;
 
         Ready (value, side)
-  | _ -> invalid_arg "receive: invalid protocol"
-
-(* TODO *)
+      ) else if remote.status = Abandoned then (
+        retire local;
+        Cancelled
+      ) else
+        Blocked
+  | _ ->
+      invalid_arg "receive: invalid protocol"
 
 let close session side =
   let local = endpoint session side in
@@ -130,4 +143,5 @@ let close session side =
           ) else
             Blocked
       | Abandoned ->
-          invalid_arg "close: abandoned peer"
+          retire local;
+          Cancelled

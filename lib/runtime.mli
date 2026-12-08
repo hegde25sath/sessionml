@@ -37,3 +37,5 @@ val send : t -> side -> payload -> side
 val receive : t -> side -> (payload * side) outcome
 
 val close : t -> side -> unit outcome
+
+val cancel : t -> side -> unit
