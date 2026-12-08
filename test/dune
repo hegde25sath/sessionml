@@ -7,3 +7,8 @@
  (name test_typing)
  (modules test_typing)
  (libraries sessionml qcheck))
+
+(test
+ (name test_runtime)
+ (modules test_runtime)
+ (libraries sessionml qcheck))
