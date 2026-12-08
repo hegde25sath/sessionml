@@ -12,3 +12,8 @@
  (name test_runtime)
  (modules test_runtime)
  (libraries sessionml qcheck))
+
+(test
+ (name test_eval)
+ (modules test_eval)
+ (libraries sessionml qcheck))

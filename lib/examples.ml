@@ -70,3 +70,13 @@ let explicit_cancel : program = {
     receiver
   ];
 }
+
+let cancelling_receiver : func = {
+  receiver with
+  body = Cancel (Var "c");
+}
+
+let discard : program = {
+  normal with
+  functions = [sender; cancelling_receiver];
+}
