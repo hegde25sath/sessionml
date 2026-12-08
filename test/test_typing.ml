@@ -396,5 +396,219 @@ let ownership_tests = [
         Error (Already_consumed "c"));
 ]
 
-let () = QCheck_runner.run_tests_main
-  (ordinary_tests @ session_tests @ ownership_tests)
+let finish : func = {
+  name = "finish";
+  param = "c";
+  param_ty = TEndpoint Session_type.End;
+  return_ty = TUnit;
+  body = Close (Var "c");
+}
+
+let transfer : func = {
+  name = "transfer";
+  param = "c";
+  param_ty = TEndpoint Session_type.End;
+  return_ty = TEndpoint Session_type.End;
+  body = Var "c";
+}
+
+let control_flow_tests = [
+  test "both branches consume endpoint" (fun () ->
+    let e =
+      If (Bool true,
+        Close (Var "c"),
+        Cancel (Var "c"))
+    in
+    typecheck ~env:end_env e = Ok TUnit);
+
+  test "inconsistent branch ownership" (fun () ->
+    let e =
+      If (Bool true,
+        Cancel (Var "c"),
+        Unit)
+    in
+    typecheck ~env:end_env e =
+      Error Branch_ownership_mismatch);
+
+  test "endpoint retained across conditional" (fun () ->
+    let e =
+      Let ("x", If (Bool true, Int 1, Int 2),
+        Close (Var "c"))
+    in
+    typecheck ~env:end_env e = Ok TUnit);
+
+  test "condition consumes endpoint" (fun () ->
+    let cond =
+      Let ("u", Cancel (Var "c"),
+        Bool true)
+    in
+    let e = If (cond, Unit, Unit) in
+    typecheck ~env:end_env e = Ok TUnit);
+
+  test "condition ownership passed to branches" (fun () ->
+    let cond =
+      Let ("u", Cancel (Var "c"),
+        Bool true)
+    in
+    let e =
+      If (cond,
+        Close (Var "c"),
+        Unit)
+    in
+    typecheck ~env:end_env e =
+      Error (Already_consumed "c"));
+
+  test "conditional returns continuation endpoint"
+    (fun () ->
+      let e =
+        If (Bool true,
+          Send (Var "c", Int 10),
+          Send (Var "c", Int 20))
+      in
+      typecheck ~env:send_env e =
+        Ok (TEndpoint Session_type.End));
+
+  test "conditional branch checked even if not taken"
+    (fun () ->
+      let e =
+        If (Bool true,
+          Close (Var "c"),
+          Send (Var "c", Int 10))
+      in
+      typecheck ~env:end_env e =
+        Error (
+          Invalid_op ("send", Session_type.End)
+        ));
+
+  test "function consumes endpoint parameter" (fun () ->
+    check_func [finish] finish = Ok ());
+
+  test "function cannot abandon endpoint parameter"
+    (fun () ->
+      let f = { finish with body = Unit } in
+      check_func [f] f =
+        Error (Unused_resource "c"));
+
+  test "function call transfers ownership" (fun () ->
+    typecheck ~functions:[finish] ~env:end_env
+      (Call ("finish", Var "c")) = Ok TUnit);
+
+  test "caller cannot reuse transferred endpoint"
+    (fun () ->
+      let e =
+        Let ("u", Call ("finish", Var "c"),
+          Close (Var "c"))
+      in
+      typecheck ~functions:[finish] ~env:end_env e =
+        Error (Already_consumed "c"));
+
+  test "function returns endpoint" (fun () ->
+    check_func [transfer] transfer = Ok ());
+
+  test "caller receives returned endpoint" (fun () ->
+    let e =
+      Let ("c1", Call ("transfer", Var "c"),
+        Close (Var "c1"))
+    in
+    typecheck ~functions:[transfer] ~env:end_env e =
+      Ok TUnit);
+
+  test "duplicate function rejected" (fun () ->
+    let p = {
+      Examples.normal with
+      functions =
+        identity :: identity :: Examples.normal.functions
+    } in
+    check_program p =
+      Error (Dup_func "identity"));
+
+  test "direct recursion rejected" (fun () ->
+    let f = {
+      identity with
+      name = "loop";
+      body = Call ("loop", Var "x")
+    } in
+    let p = {
+      Examples.normal with
+      functions = f :: Examples.normal.functions
+    } in
+    check_program p =
+      Error (Recursive_func "loop"));
+
+  test "mutual recursion rejected" (fun () ->
+    let f = {
+      identity with
+      name = "f";
+      body = Call ("g", Var "x")
+    } in
+    let g = {
+      identity with
+      name = "g";
+      body = Call ("f", Var "x")
+    } in
+    let p = {
+      Examples.normal with
+      functions = f :: g :: Examples.normal.functions
+    } in
+    match check_program p with
+    | Error (Recursive_func _) -> true
+    | _ -> false);
+
+  test "acyclic function calls accepted" (fun () ->
+    let f = {
+      identity with
+      name = "f";
+      body = Call ("identity", Var "x")
+    } in
+    let g = {
+      identity with
+      name = "g";
+      body = Call ("identity", Var "x")
+    } in
+    let h = {
+      identity with
+      name = "h";
+      return_ty = TPair (TInt, TInt);
+      body = Pair (
+        Call ("f", Var "x"),
+        Call ("g", Var "x")
+      )
+    } in
+    let p = {
+      Examples.normal with
+      functions =
+        [identity; f; g; h] @ Examples.normal.functions
+    } in
+    check_program p = Ok ());
+
+  test "unknown function in program rejected" (fun () ->
+    let f = {
+      identity with
+      name = "bad";
+      body = Call ("missing", Var "x")
+    } in
+    let p = {
+      Examples.normal with
+      functions = f :: Examples.normal.functions
+    } in
+    check_program p =
+      Error (Unknown_func "missing"));
+
+  QCheck.Test.make ~name:"consistent branch ownership independent of condition"
+    ~count:200
+    QCheck.bool
+    (fun b ->
+      let e =
+        If (Bool b,
+          Close (Var "c"),
+          Cancel (Var "c"))
+      in
+      typecheck ~env:end_env e = Ok TUnit);
+]
+
+let () =
+  QCheck_runner.run_tests_main
+    (ordinary_tests
+     @ session_tests
+     @ ownership_tests
+     @ control_flow_tests)

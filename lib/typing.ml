@@ -21,6 +21,7 @@ type type_error =
   | Already_consumed of name
   | Unused_resource of name
   | Branch_ownership_mismatch
+  | Recursive_func of name
 
 let ( let* ) r f = Result.bind r f
 
@@ -128,7 +129,7 @@ let rec infer functions env e =
       let* (tc, env1) = infer functions env cond in
       let* () = expect TBool tc in
       let* (t1, env2) = infer functions env1 e1 in
-      let* (t2, env3) = infer functions env2 e2 in
+      let* (t2, env3) = infer functions env1 e2 in
       let* () = expect t1 t2 in
       if env2 = env3 then Ok (t1, env2)
       else Error Branch_ownership_mismatch
@@ -184,16 +185,66 @@ let check_entry functions name protocol =
   let* () = expect (TEndpoint protocol) f.param_ty in
   expect TUnit f.return_ty
 
+let rec calls = function
+  | Int _
+  | Bool _
+  | String _
+  | Unit
+  | Var _ -> []
+  | Pair (e1, e2)
+  | Let (_, e1, e2)
+  | LetPair (_, _, e1, e2)
+  | Send (e1, e2) ->
+    calls e1 @ calls e2
+  | If (cond, e1, e2) ->
+    calls cond @ calls e1 @ calls e2
+  | Receive e
+  | Close e
+  | Cancel e -> calls e
+  | Call (f, arg) -> f :: calls arg
+
+module NameSet = Set.Make (String)
+
+let check_acyclic functions =
+  let rec visit active checked f =
+    if NameSet.mem f active then
+      Error (Recursive_func f)
+    else if NameSet.mem f checked then
+      Ok checked
+    else
+      let* fn = lookup_function functions f in
+      let active' = NameSet.add f active in
+      let* checked' = visit_all active' checked (calls fn.body) in
+      Ok (NameSet.add f checked')
+  and visit_all active checked = function
+    | [] -> Ok checked
+    | f :: rest ->
+      let* checked' = visit active checked f in
+      visit_all active checked' rest
+  in
+  let names = List.map (fun (f : func) -> f.name) functions in
+  let* _ = visit_all NameSet.empty NameSet.empty names in
+  Ok ()
+
 let check_program (p : program) =
-  let rec check_all seen = function
+  let rec check_unique seen = function
     | [] -> Ok ()
     | (f : func) :: rest ->
-        if List.mem f.name seen then
+        if NameSet.mem f.name seen then
           Error (Dup_func f.name)
         else
-          let* () = check_func p.functions f in
-          check_all (f.name :: seen) rest
+          check_unique (NameSet.add f.name seen) rest
   in
-  let* () = check_all [] p.functions in
+  let rec check_all = function
+    | [] -> Ok ()
+    | f :: rest ->
+        let* () = check_func p.functions f in
+        check_all rest
+  in
+  let* () = check_unique NameSet.empty p.functions in
   let* () = check_entry p.functions p.sender p.protocol in
-  check_entry p.functions p.receiver (Session_type.dual p.protocol)
+  let* () = check_entry p.functions p.receiver
+      (Session_type.dual p.protocol)
+  in
+  let* () = check_all p.functions in
+  check_acyclic p.functions
