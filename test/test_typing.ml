@@ -227,4 +227,174 @@ let session_tests = [
           Ok (TEndpoint Session_type.End));
 ]
 
-let () = QCheck_runner.run_tests_main (ordinary_tests @ session_tests)
+let ownership_tests = [
+  test "ordinary variable can be duplicated" (fun () ->
+    let e =
+      Let ("x", Int 42,
+        Pair (Var "x", Var "x"))
+    in
+    typecheck e = Ok (TPair (TInt, TInt)));
+
+  test "endpoint cannot be duplicated" (fun () ->
+    typecheck ~env:end_env
+      (Pair (Var "c", Var "c")) =
+        Error (Already_consumed "c"));
+
+  test "endpoint cannot be sent on twice" (fun () ->
+    let e =
+      Let ("c1", Send (Var "c", Int 10),
+        Let ("c2", Send (Var "c", Int 20),
+          Unit))
+    in
+    typecheck ~env:send_env e =
+      Error (Already_consumed "c"));
+
+  test "endpoint cannot be closed twice" (fun () ->
+    let e =
+      Let ("u", Close (Var "c"),
+        Close (Var "c"))
+    in
+    typecheck ~env:end_env e =
+      Error (Already_consumed "c"));
+
+  test "endpoint cannot be used after cancellation" (fun () ->
+    let e =
+      Let ("u", Cancel (Var "c"),
+        Close (Var "c"))
+    in
+    typecheck ~env:end_env e =
+      Error (Already_consumed "c"));
+
+  test "unused endpoint parameter" (fun () ->
+    typecheck ~env:end_env Unit =
+      Error (Unused_resource "c"));
+
+  test "abandoned continuation" (fun () ->
+    let e =
+      Let ("c1", Send (Var "c", Int 42),
+        Unit)
+    in
+    typecheck ~env:send_env e =
+      Error (Unused_resource "c1"));
+
+  test "unused receive continuation" (fun () ->
+    let e =
+      LetPair ("x", "c1", Receive (Var "c"),
+        Var "x")
+    in
+    typecheck ~env:recv_env e =
+      Error (Unused_resource "c1"));
+
+  test "explicit ownership transfer" (fun () ->
+    let e =
+      Let ("c1", Var "c",
+        Close (Var "c1"))
+    in
+    typecheck ~env:end_env e = Ok TUnit);
+
+  test "use after ownership transfer" (fun () ->
+    let e =
+      Let ("c1", Var "c",
+        Close (Var "c"))
+    in
+    typecheck ~env:end_env e =
+      Error (Already_consumed "c"));
+
+  test "return continuation endpoint" (fun () ->
+    let e =
+      Let ("c1", Send (Var "c", Int 42),
+        Var "c1")
+    in
+    typecheck ~env:send_env e =
+      Ok (TEndpoint Session_type.End));
+
+  test "endpoint inside pair is linear" (fun () ->
+    let e =
+      Let ("p", Pair (Int 42, Var "c"),
+        Pair (Var "p", Var "p"))
+    in
+    typecheck ~env:end_env e =
+      Error (Already_consumed "p"));
+
+  test "nested pair containing endpoint is linear" (fun () ->
+    let e =
+      Let ("p", Pair (Int 42, Pair (Bool true, Var "c")),
+        Pair (Var "p", Var "p"))
+    in
+    typecheck ~env:end_env e =
+      Error (Already_consumed "p"));
+
+  test "destructuring transfers endpoint ownership" (fun () ->
+    let e =
+      Let ("p", Pair (Int 42, Var "c"),
+        LetPair ("x", "c1", Var "p",
+          Close (Var "c1")))
+    in
+    typecheck ~env:end_env e = Ok TUnit);
+
+  test "shadow endpoint with continuation" (fun () ->
+    let e =
+      Let ("c", Send (Var "c", Int 42),
+        Close (Var "c"))
+    in
+    typecheck ~env:send_env e = Ok TUnit);
+
+  test "consumed binding does not expose shadowed endpoint"
+    (fun () ->
+      let env = [
+        "c", TEndpoint Session_type.End;
+        "d", TEndpoint Session_type.End
+      ] in
+      let e =
+        Let ("c", Var "d",
+          Let ("u", Cancel (Var "c"),
+            Cancel (Var "c")))
+      in
+      typecheck ~env e =
+        Error (Already_consumed "c"));
+
+  test "outer endpoint restored after shadowing" (fun () ->
+    let env = [
+      "c", TEndpoint Session_type.End;
+      "d", TEndpoint Session_type.End
+    ] in
+    let e =
+      Let ("u",
+        Let ("c", Var "d", Close (Var "c")),
+        Close (Var "c"))
+    in
+    typecheck ~env e = Ok TUnit);
+
+  test "normal program is linear" (fun () ->
+    check_program Examples.normal = Ok ());
+
+  test "explicit cancellation is linear" (fun () ->
+    check_program Examples.explicit_cancel = Ok ());
+
+  test "abandonment rejected in linear mode" (fun () ->
+    check_program Examples.abandon =
+      Error (Unused_resource "c2"));
+
+  QCheck.Test.make ~name:"ordinary integer variable remains unrestricted"
+    ~count:200
+    QCheck.int
+    (fun n ->
+      let e =
+        Let ("x", Int n,
+          Pair (Var "x", Var "x"))
+      in
+      typecheck e = Ok (TPair (TInt, TInt)));
+
+  QCheck.Test.make ~name:"send followed by reuse is rejected" ~count:200
+    (QCheck.pair QCheck.int QCheck.int)
+    (fun (n, m) ->
+      let e =
+        Let ("c1", Send (Var "c", Int n),
+          Send (Var "c", Int m))
+      in
+      typecheck ~env:send_env e =
+        Error (Already_consumed "c"));
+]
+
+let () = QCheck_runner.run_tests_main
+  (ordinary_tests @ session_tests @ ownership_tests)

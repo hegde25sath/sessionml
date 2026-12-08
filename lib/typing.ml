@@ -2,6 +2,13 @@ open Syntax
 
 type env = (name * ty) list
 
+type binding =
+  | Unrestricted of ty
+  | Owned of ty
+  | Consumed of ty
+
+type ownership_env = (name * binding) list
+
 type type_error =
   | Unbound_var of name
   | Unknown_func of name
@@ -11,23 +18,70 @@ type type_error =
   | Expected_endpoint of ty
   | Invalid_op of string * Session_type.t
   | Dup_func of name
+  | Already_consumed of name
+  | Unused_resource of name
+  | Branch_ownership_mismatch
 
 let ( let* ) r f = Result.bind r f
 
-let lookup (env : env) x =
-  match List.assoc_opt x env with
-  | Some t -> Ok t
-  | None -> Error (Unbound_var x)
+let rec is_resource = function
+  | TEndpoint _ -> true
+  | TPair (t1, t2) ->
+      is_resource t1 || is_resource t2
+  | _ -> false
 
-let extend (env : env) x t : env =
-  (x, t) :: env
+let make_binding t =
+  if is_resource t then Owned t
+  else Unrestricted t
+
+let extend (env : ownership_env) x t : ownership_env =
+  (x, make_binding t) :: env
+
+let initial_env (env : env) : ownership_env =
+  List.map (fun (x, t) -> x, make_binding t) env
+
+let rec take x (env : ownership_env) =
+  match env with
+  | [] ->
+      Error (Unbound_var x)
+  | (y, b) :: rest when x = y ->
+      (match b with
+       | Unrestricted t ->
+           Ok (t, env)
+       | Owned t ->
+           Ok (t, (y, Consumed t) :: rest)
+       | Consumed _ ->
+           Error (Already_consumed x))
+  | binding :: rest ->
+      let* (t, rest') = take x rest in
+      Ok (t, binding :: rest')
+
+let leave_scope (env : ownership_env) =
+  match env with
+  | (x, Owned _) :: _ ->
+      Error (Unused_resource x)
+  | (_, Unrestricted _) :: rest
+  | (_, Consumed _) :: rest ->
+      Ok rest
+  | [] ->
+      invalid_arg "leave_scope: empty environment"
+
+let rec ensure_consumed (env : ownership_env) =
+  match env with
+  | [] -> Ok ()
+  | (x, Owned _) :: _ ->
+      Error (Unused_resource x)
+  | _ :: rest ->
+      ensure_consumed rest
 
 let expect expected actual =
   if expected = actual then Ok ()
   else Error (Type_mismatch (expected, actual))
 
 let lookup_function (functions : func list) f =
-  match List.find_opt (fun (fn : func) -> fn.name = f) functions with
+  match List.find_opt
+    (fun (fn : func) -> fn.name = f) functions
+  with
   | Some fn -> Ok fn
   | None -> Error (Unknown_func f)
 
@@ -43,87 +97,87 @@ let expect_endpoint = function
 
 let rec infer functions env e =
   match e with
-  | Int _ -> Ok TInt
-
-  | Bool _ -> Ok TBool
-
-  | String _ -> Ok TString
-
-  | Unit -> Ok TUnit
-
-  | Var x -> lookup env x
-
+  | Int _ -> Ok (TInt, env)
+  | Bool _ -> Ok (TBool, env)
+  | String _ -> Ok (TString, env)
+  | Unit -> Ok (TUnit, env)
+  | Var x -> take x env
   | Pair (e1, e2) ->
-      let* t1 = infer functions env e1 in
-      let* t2 = infer functions env e2 in
-      Ok (TPair (t1, t2))
-
+      let* (t1, env1) = infer functions env e1 in
+      let* (t2, env2) = infer functions env1 e2 in
+      Ok (TPair (t1, t2), env2)
   | Let (x, e1, e2) ->
-      let* t1 = infer functions env e1 in
-      infer functions (extend env x t1) e2
-
+      let* (t1, env1) = infer functions env e1 in
+      let env2 = extend env1 x t1 in
+      let* (t2, env3) = infer functions env2 e2 in
+      let* env4 = leave_scope env3 in
+      Ok (t2, env4)
   | LetPair (x, y, e1, e2) ->
       if x = y then Error (Dup_binding x)
       else
-        let* t = infer functions env e1 in
+        let* (t, env1) = infer functions env e1 in
         (match t with
          | TPair (t1, t2) ->
-             let env' = extend (extend env x t1) y t2 in
-             infer functions env' e2
+             let env2 = extend (extend env1 x t1) y t2 in
+             let* (t3, env3) = infer functions env2 e2 in
+             let* env4 = leave_scope env3 in
+             let* env5 = leave_scope env4 in
+             Ok (t3, env5)
          | _ -> Error (Expected_pair t))
-
   | If (cond, e1, e2) ->
-      let* tc = infer functions env cond in
+      let* (tc, env1) = infer functions env cond in
       let* () = expect TBool tc in
-      let* t1 = infer functions env e1 in
-      let* t2 = infer functions env e2 in
+      let* (t1, env2) = infer functions env1 e1 in
+      let* (t2, env3) = infer functions env2 e2 in
       let* () = expect t1 t2 in
-      Ok t1
-
+      if env2 = env3 then Ok (t1, env2)
+      else Error Branch_ownership_mismatch
   | Call (f, arg) ->
       let* fn = lookup_function functions f in
-      let* t = infer functions env arg in
+      let* (t, env1) = infer functions env arg in
       let* () = expect fn.param_ty t in
-      Ok fn.return_ty
-
+      Ok (fn.return_ty, env1)
   | Send (c, v) ->
-      let* tc = infer functions env c in
+      let* (tc, env1) = infer functions env c in
       let* s = expect_endpoint tc in
       (match s with
         | Session_type.Send (a, s') ->
-            let* tv = infer functions env v in
+            let* (tv, env2) = infer functions env1 v in
             let* () = expect (payload_ty a) tv in
-            Ok (TEndpoint s')
+            Ok (TEndpoint s', env2)
         | _ ->
           Error (Invalid_op ("send", s)))
   | Receive c ->
-      let* tc = infer functions env c in
+      let* (tc, env1) = infer functions env c in
       let* s = expect_endpoint tc in
       (match s with
        | Session_type.Recv (a, s') ->
-           Ok (TPair (payload_ty a, TEndpoint s'))
+           Ok (TPair (payload_ty a, TEndpoint s'), env1)
        | _ ->
            Error (Invalid_op ("receive", s)))
   | Close c ->
-      let* tc = infer functions env c in
+      let* (tc, env1) = infer functions env c in
       let* s = expect_endpoint tc in
       (match s with
        | Session_type.End ->
-           Ok TUnit
+           Ok (TUnit, env1)
        | _ ->
            Error (Invalid_op ("close", s)))
   | Cancel c ->
-      let* tc = infer functions env c in
+      let* (tc, env1) = infer functions env c in
       let* _ = expect_endpoint tc in
-      Ok TUnit
+      Ok (TUnit, env1)
 
 let typecheck ?(functions = []) ?(env = []) e =
-  infer functions env e
+  let* (t, env') = infer functions (initial_env env) e in
+  let* () = ensure_consumed env' in
+  Ok t
 
 let check_func functions (f : func) =
-  let env = [f.param, f.param_ty] in
-  let* t = infer functions env f.body in
-  expect f.return_ty t
+  let env = initial_env [f.param, f.param_ty] in
+  let* (t, env') = infer functions env f.body in
+  let* () = expect f.return_ty t in
+  ensure_consumed env'
 
 let check_entry functions name protocol =
   let* f = lookup_function functions name in
@@ -140,12 +194,6 @@ let check_program (p : program) =
           let* () = check_func p.functions f in
           check_all (f.name :: seen) rest
   in
-
   let* () = check_all [] p.functions in
-
-  let* () =
-    check_entry p.functions p.sender p.protocol
-  in
-
-  check_entry p.functions p.receiver
-    (Session_type.dual p.protocol)
+  let* () = check_entry p.functions p.sender p.protocol in
+  check_entry p.functions p.receiver (Session_type.dual p.protocol)
