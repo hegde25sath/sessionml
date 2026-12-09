@@ -80,3 +80,27 @@ let discard : program = {
   normal with
   functions = [sender; cancelling_receiver];
 }
+
+let wrong_payload_sender : func = {
+  sender with
+  body =
+    Let ("c1", Send (Var "c", Bool true),
+      Cancel (Var "c1"));
+}
+
+let wrong_payload : program = {
+  normal with
+  functions = [wrong_payload_sender; receiver];
+}
+
+let reusing_sender : func = {
+  sender with
+  body =
+    Let ("c1", Send (Var "c", Int 10),
+      Cancel (Var "c"));
+}
+
+let reuse : program = {
+  normal with
+  functions = [reusing_sender; receiver];
+}
