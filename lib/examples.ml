@@ -104,3 +104,20 @@ let reuse : program = {
   normal with
   functions = [reusing_sender; receiver];
 }
+
+let rec delay n body =
+  if n <= 0 then body
+  else Let ("delay", Unit, delay (n - 1) body)
+
+let delayed_receiver : func = {
+  receiver with
+  body = delay 12 receiver.body;
+}
+
+let drain : program = {
+  normal with
+  functions = [
+    abandoning_sender;
+    delayed_receiver;
+  ];
+}

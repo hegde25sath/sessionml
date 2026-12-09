@@ -7,6 +7,7 @@ let examples = [
   "discard", Examples.discard;
   "wrong-payload", Examples.wrong_payload;
   "reuse", Examples.reuse;
+  "drain", Examples.drain;
 ]
 
 let main () =

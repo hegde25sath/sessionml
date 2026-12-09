@@ -251,6 +251,32 @@ let evaluation_tests = [
       && r.a = Eval.Running
       && r.b = Eval.Running
       && r.events = []);
+
+  test "receiver drains messages after sender cancellation"
+    (fun () ->
+      let r = run Typing.Affine Examples.drain in
+
+      r.termination = Eval.Completed
+
+      && r.events = [
+        Runtime.A,
+          Eval.Sent (Runtime.VInt 10, Eval.Enqueued);
+
+        Runtime.A,
+          Eval.Sent (Runtime.VInt 20, Eval.Enqueued);
+
+        Runtime.A,
+          Eval.CancelledEndpoint;
+
+        Runtime.B,
+          Eval.Received (Runtime.VInt 10);
+
+        Runtime.B,
+          Eval.Received (Runtime.VInt 20);
+
+        Runtime.B,
+          Eval.ObservedCancellation Eval.ReceiveOp;
+      ]);
 ]
 
 let () = QCheck_runner.run_tests_main evaluation_tests
