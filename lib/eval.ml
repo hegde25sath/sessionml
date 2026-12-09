@@ -268,13 +268,17 @@ let step session functions emit p =
        | Runtime.Cancelled ->
            abort CloseOp)
 
-let run ?(max_rounds = 100_000) core =
+let run
+    ?(max_rounds = 100_000)
+    ?(on_step = fun (_ : Runtime.t) -> ())
+    core =
   if max_rounds < 0 then
     invalid_arg "negative round limit";
 
   let program = Core.to_syntax core in
 
   let session = Runtime.create program.protocol in
+  on_step session;
 
   let a =
     make_process program.functions
@@ -313,9 +317,13 @@ let run ?(max_rounds = 100_000) core =
         step session program.functions emit a
       in
 
+      if progress_a then on_step session;
+
       let progress_b =
         step session program.functions emit b
       in
+
+      if progress_b then on_step session;
 
       if not progress_a && not progress_b then
         finish Stuck (rounds + 1)
