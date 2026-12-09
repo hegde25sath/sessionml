@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: cachix/install-nix-action@v31
+
+      - name: Build
+        run: nix develop --command dune build @all
+
+      - name: Test
+        run: nix develop --command dune runtest --force
+
+      - name: Run normal example
+        run: |
+          nix develop --command \
+            dune exec ./bin/main.exe -- \
+            --example normal --mode linear
+
+      - name: Run affine cancellation example
+        run: |
+          nix develop --command \
+            dune exec ./bin/main.exe -- \
+            --example drain --mode affine --trace
